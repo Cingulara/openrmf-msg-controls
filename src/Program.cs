@@ -2,8 +2,10 @@
 // Licensed under the GNU GENERAL PUBLIC LICENSE Version 3, 29 June 2007 license. See LICENSE file in the project root for full license information.
 using System;
 using System.Collections.Generic;
-using NATS.Client;
+using NATS.Client.Core;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using NLog;
 using NLog.Config;
 using openrmf_msg_controls.Models;
@@ -42,7 +44,12 @@ namespace openrmf_msg_controls
                 return period;
         }
 
-        static void Main(string[] args)
+        private static string GetMessageData(NatsMsg<byte[]> message)
+        {
+            return Encoding.UTF8.GetString(message.Data ?? Array.Empty<byte>());
+        }
+
+        static async Task Main(string[] args)
         {
             // Configure MongoDB GUID serialization for legacy compatibility
             BsonSerializer.RegisterSerializer(new GuidSerializer(GuidRepresentation.CSharpLegacy));
@@ -79,62 +86,27 @@ namespace openrmf_msg_controls
                 }
             }
             LogManager.ReconfigExistingLoggers();
-            ControlsDBContext _context;
+            await using var client = RecordGenerator.GetNATSClient();
+            await client.ConnectAsync();
 
-            // Create a new connection factory to create a connection.
-            ConnectionFactory cf = new ConnectionFactory();
-
-
-            // add the options for the server, reconnecting, and the handler events
-            Options opts = ConnectionFactory.GetDefaultOptions();
-            opts.MaxReconnect = -1;
-            opts.ReconnectWait = 2000;
-            opts.Name = "openrmf-msg-controls";
-            opts.Url = Environment.GetEnvironmentVariable("NATSSERVERURL");
-            opts.AsyncErrorEventHandler += (sender, events) =>
-            {
-                logger.Info("NATS client error. Server: {0}. Message: {1}. Subject: {2}", events.Conn.ConnectedUrl, events.Error, events.Subscription.Subject);
-            };
-
-            opts.ServerDiscoveredEventHandler += (sender, events) =>
-            {
-                logger.Info("A new server has joined the cluster: {0}", events.Conn.DiscoveredServers);
-            };
-
-            opts.ClosedEventHandler += (sender, events) =>
-            {
-                logger.Info("Connection Closed: {0}", events.Conn.ConnectedUrl);
-            };
-
-            opts.ReconnectedEventHandler += (sender, events) =>
-            {
-                logger.Info("Connection Reconnected: {0}", events.Conn.ConnectedUrl);
-            };
-
-            opts.DisconnectedEventHandler += (sender, events) =>
-            {
-                logger.Info("Connection Disconnected: {0}", events.Conn.ConnectedUrl);
-            };
-            
-            // Creates a live connection to the NATS Server with the above options
-            IConnection c = cf.CreateConnection(opts);
-            
             var options = new DbContextOptionsBuilder<ControlsDBContext>().UseInMemoryDatabase("ControlSet").Options;
-            _context = new ControlsDBContext(options);
+            using var _context = new ControlsDBContext(options);
+            using var contextLock = new SemaphoreSlim(1, 1);
 
             // setup the internal database
             ControlsLoader.LoadControlsXML(_context);
 
             // send back a full listing of controls based on the filter passed in
-            EventHandler<MsgHandlerEventArgs> getControls = (sender, natsargs) =>
+            async Task GetControls(NatsMsg<byte[]> message)
             {
+                string data = GetMessageData(message);
                 try {
                     // print the message
-                    logger.Info("New NATS subject: {0}", natsargs.Message.Subject);
-                    logger.Info("New NATS data: {0}",Encoding.UTF8.GetString(natsargs.Message.Data));
+                    logger.Info("New NATS subject: {0}", message.Subject);
+                    logger.Info("New NATS data: {0}", data);
                     var listing = _context.ControlSets.ToList();
                     var result = new List<ControlSet>(); // put all results in here
-                    Filter filter = JsonConvert.DeserializeObject<Filter>(Encoding.UTF8.GetString(natsargs.Message.Data));
+                    Filter filter = JsonConvert.DeserializeObject<Filter>(data);
                     if (listing != null) {
                         // figure out the impact level filter
                         if (filter != null && !string.IsNullOrEmpty(filter.impactLevel) && filter.impactLevel.Trim().ToLower() == "low")
@@ -160,23 +132,23 @@ namespace openrmf_msg_controls
                     string msg = JsonConvert.SerializeObject(result);
                     // publish back out on the reply line to the calling publisher
                     logger.Info("Sending back compressed Checklist Data");
-                    c.Publish(natsargs.Message.Reply, Encoding.UTF8.GetBytes(Compression.CompressString(msg)));
-                    c.Flush(); // flush the line
+                    await message.ReplyAsync(Encoding.UTF8.GetBytes(Compression.CompressString(msg)));
                 }
                 catch (Exception ex) {
                     // log it here
-                    logger.Error(ex, "Error retrieving controls for the filter sent {0}", Encoding.UTF8.GetString(natsargs.Message.Data));
+                    logger.Error(ex, "Error retrieving controls for the filter sent {0}", data);
                 }
-            };
+            }
             
             // send back a full listing of controls based on the filter passed in
-            EventHandler<MsgHandlerEventArgs> getControlsByTerm = (sender, natsargs) =>
+            async Task GetControlsByTerm(NatsMsg<byte[]> message)
             {
+                string data = GetMessageData(message);
                 try {
                     // print the message
-                    logger.Info("New NATS subject: {0}", natsargs.Message.Subject);
-                    logger.Info("New NATS data: {0}",Encoding.UTF8.GetString(natsargs.Message.Data));
-                    string term = Encoding.UTF8.GetString(natsargs.Message.Data);
+                    logger.Info("New NATS subject: {0}", message.Subject);
+                    logger.Info("New NATS data: {0}", data);
+                    string term = data;
                     string searchTerm = term.Replace(" ", ""); // get rid of things we do not need
                     string msg = "";
                     // find the control from the data passed in
@@ -199,23 +171,77 @@ namespace openrmf_msg_controls
 
                     // publish back out on the reply line to the calling publisher
                     logger.Info("Sending back compressed Checklist Data");
-                    c.Publish(natsargs.Message.Reply, Encoding.UTF8.GetBytes(Compression.CompressString(msg)));
-                    c.Flush(); // flush the line
+                    await message.ReplyAsync(Encoding.UTF8.GetBytes(Compression.CompressString(msg)));
                 }
                 catch (Exception ex) {
                     // log it here
-                    logger.Error(ex, "Error retrieving control for search term {0}", Encoding.UTF8.GetString(natsargs.Message.Data));
+                    logger.Error(ex, "Error retrieving control for search term {0}", data);
                 }
+            }
+
+            logger.Info("setting up the OpenRMF control subscription by filter");
+            await using var controls = await client.Connection.SubscribeCoreAsync<byte[]>("openrmf.controls");
+
+            logger.Info("setting up the OpenRMF control subscription by search term");
+            await using var controlsByTerm = await client.Connection.SubscribeCoreAsync<byte[]>("openrmf.controls.search");
+
+            using var cancellation = new CancellationTokenSource();
+            ConsoleCancelEventHandler cancelHandler = (sender, eventArgs) =>
+            {
+                eventArgs.Cancel = true;
+                cancellation.Cancel();
             };
+            Console.CancelKeyPress += cancelHandler;
+            try
+            {
+                await Task.WhenAll(
+                    ProcessMessagesAsync(controls, GetControls, contextLock, logger, cancellation),
+                    ProcessMessagesAsync(controlsByTerm, GetControlsByTerm, contextLock, logger, cancellation));
+            }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+            {
+            }
+            finally
+            {
+                Console.CancelKeyPress -= cancelHandler;
+            }
+        }
 
-            // The simple way to create an asynchronous subscriber
-            // is to simply pass the event in.  Messages will start
-            // arriving immediately.
-            logger.Info("setting up the OpenRMF control subscription by filter");
-            IAsyncSubscription asyncControls = c.SubscribeAsync("openrmf.controls", getControls);
+        private static async Task ProcessMessagesAsync(
+            INatsSub<byte[]> subscription,
+            Func<NatsMsg<byte[]>, Task> handler,
+            SemaphoreSlim contextLock,
+            Logger logger,
+            CancellationTokenSource cancellation)
+        {
+            try
+            {
+                await foreach (var message in subscription.Msgs.ReadAllAsync(cancellation.Token))
+                {
+                    if (message.Error != null)
+                    {
+                        logger.Error(message.Error, "Error reading NATS message on {0}", message.Subject);
+                        continue;
+                    }
 
-            logger.Info("setting up the OpenRMF control subscription by filter");
-            IAsyncSubscription asyncControlByTerm = c.SubscribeAsync("openrmf.controls.search", getControlsByTerm);
+                    await contextLock.WaitAsync(cancellation.Token);
+                    try
+                    {
+                        await handler(message);
+                    }
+                    finally
+                    {
+                        contextLock.Release();
+                    }
+                }
+
+                if (!cancellation.IsCancellationRequested)
+                    throw new InvalidOperationException("NATS subscription ended unexpectedly.");
+            }
+            finally
+            {
+                cancellation.Cancel();
+            }
         }
     }
 }
