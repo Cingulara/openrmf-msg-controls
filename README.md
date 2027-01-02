@@ -12,6 +12,12 @@ Set `NATSSERVERURL` to the NATS server URL; if unset, the client uses its defaul
 Requests use UTF-8 payloads, and replies retain the existing UTF-8, Base64-encoded
 compressed format.
 
+## What is required
+* .NET 10.x
+* running `dotnet add package NATS.Net` to add the package
+* dotnet restore to pull in all required libraries
+* The C# NATS.Net library 
+
 ## Running the NATS docker images
 * docker run --rm --name nats-main -p 4222:4222 -p 6222:6222 -p 8222:8222 nats:2.15.4-alpine3.25
 * this is the default and lets you run a NATS server version 2.x (as of 12/2026)
@@ -23,5 +29,5 @@ compressed format.
 * `dotnet test tests/openrmf-msg-controls-tests.csproj` to run the tests
 
 ## Making your local Docker image
-* make build
-* make latest
+* make docker
+* make dockerhub
